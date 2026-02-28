@@ -1,0 +1,4 @@
+claude-agent-sdk
+anyio
+requests
+python-dotenv

@@ -1,50 +1,44 @@
 """
 tools/firecrawl_client.py
 
-Thin Firecrawl v1 search wrapper.
-All configuration read from environment variables — no secrets hardcoded.
-
-Required env var:
-  FIRECRAWL_API_KEY   API key from app.firecrawl.dev
+Async Firecrawl v1 search wrapper using httpx.
+All auth tokens are passed as parameters per-request (multi-tenant safe).
+No secrets read from environment variables.
 """
 
-import os
-import requests
+import logging
+
+import httpx
 
 _BASE = "https://api.firecrawl.dev/v1"
 
-
-def _headers() -> dict:
-    key = os.environ.get("FIRECRAWL_API_KEY")
-    if not key:
-        raise RuntimeError("FIRECRAWL_API_KEY env var is not set.")
-    return {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-    }
+logger = logging.getLogger(__name__)
 
 
-def search(query: str, limit: int = 5) -> list[dict]:
+async def search(query: str, api_key: str, limit: int = 5) -> list[dict]:
     """
     Search the web via Firecrawl and return up to `limit` results.
 
     Each result is a dict with keys: url, title, description, markdown.
     Returns an empty list on non-fatal errors (e.g., quota exceeded).
     """
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
     try:
-        resp = requests.post(
-            f"{_BASE}/search",
-            headers=_headers(),
-            json={"query": query, "limit": limit},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return resp.json().get("data", [])
-    except requests.HTTPError as exc:
-        # Non-fatal: log and return empty so the agent can still generate ideas
-        status = exc.response.status_code if exc.response is not None else "?"
-        print(f"[firecrawl_client] HTTP {status} from Firecrawl: {exc}")
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                f"{_BASE}/search",
+                headers=headers,
+                json={"query": query, "limit": limit},
+            )
+            resp.raise_for_status()
+            return resp.json().get("data", [])
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        logger.warning("[firecrawl_client] HTTP %s from Firecrawl: %s", status, exc)
         return []
-    except requests.RequestException as exc:
-        print(f"[firecrawl_client] Request error: {exc}")
+    except httpx.RequestError as exc:
+        logger.warning("[firecrawl_client] Request error: %s", exc)
         return []

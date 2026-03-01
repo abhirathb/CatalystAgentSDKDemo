@@ -9,24 +9,20 @@ Workflow (per /playbooks/marketing/sop.md):
   3. Group by section; count "Scheduled" tasks.
   4. If Scheduled < 3:
        a. Search for coffee inspiration via Firecrawl.
-       b. Generate 3 content ideas (title, caption, CTA) via Claude Agent SDK.
+       b. Generate 3 content ideas (title, caption, CTA) via Anthropic Messages API.
        c. Create Draft tasks in Asana (idempotency: skip if name already exists).
   5. Log to ledger/marketing/responses.jsonl.
 
-Uses Claude Agent SDK for all Claude calls (OAuth, no API key needed).
-Uses tools/asana_client.py and tools/firecrawl_client.py (sync HTTP).
+Uses the Anthropic Python SDK with injected credentials (multi-tenant safe).
+Uses tools/asana_client.py and tools/firecrawl_client.py (async httpx).
 """
 
 import json
-import os
+import logging
 import re
 from datetime import date, timedelta
 
-from claude_agent_sdk import (
-    query,
-    ClaudeAgentOptions,
-    ResultMessage,
-)
+import anthropic
 
 from tools.asana_client import (
     get_project_tasks,
@@ -36,6 +32,39 @@ from tools.asana_client import (
 )
 from tools.firecrawl_client import search
 from tools.logger import append_ledger_record
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Model config
+# ---------------------------------------------------------------------------
+
+_MODEL = "claude-opus-4-6"
+
+# ---------------------------------------------------------------------------
+# Tool definitions for Anthropic tool-use loop
+# ---------------------------------------------------------------------------
+
+_TOOLS: list[dict] = [
+    {
+        "name": "generate_content_ideas",
+        "description": (
+            "Generate exactly 3 coffee-related social media content ideas "
+            "based on the provided inspiration context. Each idea includes "
+            "title, caption, cta, and content_type."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "inspiration_context": {
+                    "type": "string",
+                    "description": "Recent coffee content from the web or general topic guidance.",
+                },
+            },
+            "required": ["inspiration_context"],
+        },
+    }
+]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -56,13 +85,11 @@ def _parse_json_array(raw: str) -> list[dict]:
             line for line in text.splitlines()
             if not line.strip().startswith("```")
         ).strip()
-    # Try direct parse
     try:
         result = json.loads(text)
         return result if isinstance(result, list) else [result]
     except json.JSONDecodeError:
         pass
-    # Fallback: extract first [...] block
     match = re.search(r"\[[\s\S]+\]", text)
     if match:
         return json.loads(match.group())
@@ -70,7 +97,7 @@ def _parse_json_array(raw: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# AI content generation — one Claude call
+# AI content generation — one Claude call with tool-use loop
 # ---------------------------------------------------------------------------
 
 _CONTENT_SYSTEM_PROMPT = """\
@@ -97,8 +124,11 @@ Rules:
 """
 
 
-async def _generate_ideas(firecrawl_results: list[dict]) -> list[dict]:
-    """Call Claude (via Agent SDK) to generate 3 content ideas."""
+async def _generate_ideas(
+    firecrawl_results: list[dict],
+    client: anthropic.AsyncAnthropic,
+) -> list[dict]:
+    """Call Claude via Anthropic Messages API (tool-use loop) to generate content ideas."""
     if firecrawl_results:
         context_lines = [
             f"- {r.get('title', 'Untitled')} | {r.get('url', '')} — {r.get('description', '')}"
@@ -112,35 +142,90 @@ async def _generate_ideas(firecrawl_results: list[dict]) -> list[dict]:
             "sustainability, home brewing techniques)."
         )
 
-    result_text: str | None = None
+    messages: list[dict] = [{"role": "user", "content": context}]
 
-    async for msg in query(
-        prompt=context,
-        options=ClaudeAgentOptions(
-            system_prompt=_CONTENT_SYSTEM_PROMPT,
-            allowed_tools=[],
-            max_turns=3,
-        ),
-    ):
-        if isinstance(msg, ResultMessage):
-            result_text = msg.result
+    # Tool-use loop: send → check tool_use → execute → send tool_result → repeat
+    while True:
+        response = await client.messages.create(
+            model=_MODEL,
+            max_tokens=2048,
+            system=_CONTENT_SYSTEM_PROMPT,
+            messages=messages,
+            tools=_TOOLS,
+        )
 
-    if not result_text:
-        raise ValueError("No content ideas returned from Claude.")
+        messages.append({"role": "assistant", "content": response.content})
 
-    return _parse_json_array(result_text)
+        if response.stop_reason == "end_turn":
+            result_text = ""
+            for block in response.content:
+                if hasattr(block, "text"):
+                    result_text += block.text
+            if not result_text.strip():
+                raise ValueError("No content ideas returned from Claude.")
+            return _parse_json_array(result_text)
+
+        elif response.stop_reason == "tool_use":
+            tool_results = []
+            for block in response.content:
+                if block.type != "tool_use":
+                    continue
+                if block.name == "generate_content_ideas":
+                    # The model wants to invoke our content generation tool.
+                    # We return the inspiration context back and ask it to produce the JSON.
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": json.dumps({
+                            "instruction": "Generate the 3 content ideas as a JSON array now.",
+                            "inspiration_context": block.input.get("inspiration_context", context),
+                        }),
+                    })
+                else:
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": json.dumps({"error": f"Unknown tool: {block.name}"}),
+                    })
+            messages.append({"role": "user", "content": tool_results})
+
+        else:
+            result_text = ""
+            for block in response.content:
+                if hasattr(block, "text"):
+                    result_text += block.text
+            if result_text.strip():
+                return _parse_json_array(result_text)
+            raise ValueError(f"Unexpected stop_reason '{response.stop_reason}' from content generation.")
 
 
 # ---------------------------------------------------------------------------
 # Public interface
 # ---------------------------------------------------------------------------
 
-async def run(work_order: dict) -> dict:
+async def run(
+    work_order: dict,
+    api_key: str,
+    asana_token: str,
+    asana_marketing_project_gid: str,
+    firecrawl_api_key: str | None = None,
+    user_id: str | None = None,
+) -> dict:
     """
     Execute the MarketingAgent workflow.
-    Returns a sub-agent response dict matching the Work Order response schema.
+
+    Args:
+        work_order:                     Work Order dict from master agent.
+        api_key:                        Anthropic API key for this tenant.
+        asana_token:                    Asana Personal Access Token for this tenant.
+        asana_marketing_project_gid:    GID of the "Marketing – Content Calendar" project.
+        firecrawl_api_key:              Firecrawl API key (optional; falls back gracefully).
+        user_id:                        Tenant user ID for logging (optional).
+
+    Returns:
+        Sub-agent response dict matching the Work Order response schema.
     """
-    project_gid = os.environ["ASANA_MARKETING_PROJECT_GID"]
+    client = anthropic.AsyncAnthropic(api_key=api_key)
     actions_taken: list[str] = []
     created_tasks: list[dict] = []
     needs_human_review = False
@@ -150,10 +235,10 @@ async def run(work_order: dict) -> dict:
     # ------------------------------------------------------------------
     # 1. Fetch tasks & filter to this week
     # ------------------------------------------------------------------
-    sections = get_sections(project_gid)
+    sections = await get_sections(asana_marketing_project_gid, asana_token)
     section_map: dict[str, str] = {s["name"]: s["gid"] for s in sections}
 
-    all_tasks = get_project_tasks(project_gid)
+    all_tasks = await get_project_tasks(asana_marketing_project_gid, asana_token)
 
     week_tasks = [
         t for t in all_tasks
@@ -193,10 +278,13 @@ async def run(work_order: dict) -> dict:
         # ------------------------------------------------------------------
         # 3. Search Firecrawl for coffee content inspiration
         # ------------------------------------------------------------------
-        firecrawl_results = search(
-            "specialty coffee trends content ideas site:perfectdailygrind.com OR site:sprudge.com",
-            limit=5,
-        )
+        firecrawl_results: list[dict] = []
+        if firecrawl_api_key:
+            firecrawl_results = await search(
+                "specialty coffee trends content ideas site:perfectdailygrind.com OR site:sprudge.com",
+                api_key=firecrawl_api_key,
+                limit=5,
+            )
         actions_taken.append(
             f"Firecrawl returned {len(firecrawl_results)} results."
             if firecrawl_results
@@ -207,8 +295,9 @@ async def run(work_order: dict) -> dict:
         # 4. Generate 3 content ideas via Claude
         # ------------------------------------------------------------------
         try:
-            ideas = await _generate_ideas(firecrawl_results)
+            ideas = await _generate_ideas(firecrawl_results, client)
         except Exception as exc:
+            logger.warning("[marketing] Content generation failed: %s", exc)
             actions_taken.append(f"Content generation failed: {exc}")
             needs_human_review = True
             ideas = []
@@ -236,11 +325,8 @@ async def run(work_order: dict) -> dict:
             cta = idea.get("cta", "")
             content_type = idea.get("content_type", "")
 
-            # Skip if a task with this name already exists this week
             if title.lower() in existing_names:
-                actions_taken.append(
-                    f"Skipped (already exists): '{title}'"
-                )
+                actions_taken.append(f"Skipped (already exists): '{title}'")
                 continue
 
             notes = (
@@ -249,10 +335,11 @@ async def run(work_order: dict) -> dict:
                 f"Content type: {content_type}"
             )
 
-            new_task = create_task(
-                project_gid=project_gid,
+            new_task = await create_task(
+                project_gid=asana_marketing_project_gid,
                 name=title,
                 notes=notes,
+                token=asana_token,
                 section_gid=draft_section_gid,
             )
 
@@ -279,6 +366,7 @@ async def run(work_order: dict) -> dict:
             "agent": "marketing",
             "task_type": work_order.get("task_type", "process_content_calendar"),
             "work_id": work_order["work_id"],
+            "user_id": user_id,
             "status": "needs_review" if needs_human_review else "success",
             "week_range": f"{week_start} to {week_end}",
             "status_counts": status_counts,

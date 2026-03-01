@@ -1,17 +1,12 @@
 """
 tools/asana_client.py
 
-Thin Asana REST API wrapper.
-All configuration read from environment variables — no secrets hardcoded.
-
-Required env vars:
-  ASANA_ACCESS_TOKEN        Personal Access Token from Asana account settings
-  ASANA_SUPPORT_PROJECT_GID GID of the "Support – Inbox" project
-  ASANA_MARKETING_PROJECT_GID GID of the "Marketing – Content Calendar" project
+Async Asana REST API wrapper using httpx.
+All auth tokens are passed as parameters per-request (multi-tenant safe).
+No secrets read from environment variables.
 """
 
-import os
-import requests
+import httpx
 
 _BASE = "https://app.asana.com/api/1.0"
 
@@ -22,10 +17,7 @@ _TASK_FIELDS = (
 )
 
 
-def _headers() -> dict:
-    token = os.environ.get("ASANA_ACCESS_TOKEN")
-    if not token:
-        raise RuntimeError("ASANA_ACCESS_TOKEN env var is not set.")
+def _headers(token: str) -> dict:
     return {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
@@ -37,23 +29,23 @@ def _headers() -> dict:
 # Sections
 # ---------------------------------------------------------------------------
 
-def get_sections(project_gid: str) -> list[dict]:
+async def get_sections(project_gid: str, token: str) -> list[dict]:
     """Return all sections for a project, each with {gid, name}."""
-    resp = requests.get(
-        f"{_BASE}/projects/{project_gid}/sections",
-        headers=_headers(),
-        params={"opt_fields": "gid,name"},
-        timeout=15,
-    )
-    resp.raise_for_status()
-    return resp.json()["data"]
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.get(
+            f"{_BASE}/projects/{project_gid}/sections",
+            headers=_headers(token),
+            params={"opt_fields": "gid,name"},
+        )
+        resp.raise_for_status()
+        return resp.json()["data"]
 
 
 # ---------------------------------------------------------------------------
 # Tasks
 # ---------------------------------------------------------------------------
 
-def get_project_tasks(project_gid: str) -> list[dict]:
+async def get_project_tasks(project_gid: str, token: str) -> list[dict]:
     """
     Fetch all *incomplete* tasks in a project, handling pagination.
     Each task includes memberships so callers can group by section.
@@ -61,53 +53,58 @@ def get_project_tasks(project_gid: str) -> list[dict]:
     all_tasks: list[dict] = []
     params: dict = {
         "project": project_gid,
-        "completed_since": "now",   # incomplete only
+        "completed_since": "now",
         "opt_fields": _TASK_FIELDS,
         "limit": 100,
     }
-    while True:
-        resp = requests.get(
-            f"{_BASE}/tasks",
-            headers=_headers(),
-            params=params,
-            timeout=15,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        all_tasks.extend(payload["data"])
-        next_page = payload.get("next_page") or {}
-        offset = next_page.get("offset")
-        if not offset:
-            break
-        params["offset"] = offset
+    async with httpx.AsyncClient(timeout=15) as client:
+        while True:
+            resp = await client.get(
+                f"{_BASE}/tasks",
+                headers=_headers(token),
+                params=params,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            all_tasks.extend(payload["data"])
+            next_page = payload.get("next_page") or {}
+            offset = next_page.get("offset")
+            if not offset:
+                break
+            params["offset"] = offset
     return all_tasks
 
 
-def add_comment(task_gid: str, text: str) -> dict:
+async def add_comment(task_gid: str, text: str, token: str) -> dict:
     """Add a comment (story) to a task. Returns the created story object."""
-    resp = requests.post(
-        f"{_BASE}/tasks/{task_gid}/stories",
-        headers=_headers(),
-        json={"data": {"text": text}},
-        timeout=15,
-    )
-    resp.raise_for_status()
-    return resp.json()["data"]
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.post(
+            f"{_BASE}/tasks/{task_gid}/stories",
+            headers=_headers(token),
+            json={"data": {"text": text}},
+        )
+        resp.raise_for_status()
+        return resp.json()["data"]
 
 
-def move_task_to_section(task_gid: str, section_gid: str) -> None:
+async def move_task_to_section(task_gid: str, section_gid: str, token: str) -> None:
     """Move a task into the given section (within the same project)."""
-    resp = requests.post(
-        f"{_BASE}/sections/{section_gid}/addTask",
-        headers=_headers(),
-        json={"data": {"task": task_gid}},
-        timeout=15,
-    )
-    resp.raise_for_status()
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.post(
+            f"{_BASE}/sections/{section_gid}/addTask",
+            headers=_headers(token),
+            json={"data": {"task": task_gid}},
+        )
+        resp.raise_for_status()
 
 
-def create_task(project_gid: str, name: str, notes: str = "",
-                section_gid: str | None = None) -> dict:
+async def create_task(
+    project_gid: str,
+    name: str,
+    token: str,
+    notes: str = "",
+    section_gid: str | None = None,
+) -> dict:
     """
     Create a task in a project, optionally placing it directly into a section.
     Returns the created task object {gid, name}.
@@ -126,18 +123,18 @@ def create_task(project_gid: str, name: str, notes: str = "",
             "notes": notes,
             "projects": [project_gid],
         }
-    resp = requests.post(
-        f"{_BASE}/tasks",
-        headers=_headers(),
-        json={"data": data},
-        timeout=15,
-    )
-    resp.raise_for_status()
-    return resp.json()["data"]
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.post(
+            f"{_BASE}/tasks",
+            headers=_headers(token),
+            json={"data": data},
+        )
+        resp.raise_for_status()
+        return resp.json()["data"]
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Helpers (pure Python, no I/O)
 # ---------------------------------------------------------------------------
 
 def group_tasks_by_section(tasks: list[dict]) -> dict[str, list[dict]]:

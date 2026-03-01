@@ -3,26 +3,27 @@ agents/master.py
 
 Master agent for BeanLoop.
 Responsibilities:
-  - Receive the user message.
+  - Receive the user message + conversation history.
   - Classify intent as "customer_support" or "marketing".
   - Produce a structured Work Order (dict) for the appropriate sub-agent.
 
-Uses the Claude Agent SDK (OAuth auth via claude CLI).
-No API keys required — authentication is managed by `claude auth login`.
+Uses the Anthropic Python SDK with per-request API keys (multi-tenant safe).
 """
 
 import json
+import logging
 import re
 import uuid
-import anyio
 
-from claude_agent_sdk import (
-    query,
-    ClaudeAgentOptions,
-    ResultMessage,
-    CLINotFoundError,
-    CLIConnectionError,
-)
+import anthropic
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Model config
+# ---------------------------------------------------------------------------
+
+_MODEL = "claude-opus-4-6"
 
 # ---------------------------------------------------------------------------
 # System prompt
@@ -69,7 +70,7 @@ def _parse_work_order(raw: str) -> dict:
     """Extract and parse the JSON work order from the agent's result string."""
     text = raw.strip()
 
-    # Strip markdown code fences if the agent wrapped the JSON
+    # Strip markdown code fences if the model wrapped the JSON
     if text.startswith("```"):
         lines = text.splitlines()
         text = "\n".join(
@@ -77,7 +78,6 @@ def _parse_work_order(raw: str) -> dict:
             if not line.strip().startswith("```")
         ).strip()
 
-    # Try direct parse first
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -95,29 +95,48 @@ def _parse_work_order(raw: str) -> dict:
 # Public interface
 # ---------------------------------------------------------------------------
 
-async def run(user_message: str) -> dict:
+async def run(
+    user_message: str,
+    api_key: str,
+    conversation_history: list[dict] | None = None,
+    user_id: str | None = None,
+) -> dict:
     """
     Classify user intent and return a Work Order dict.
 
+    Args:
+        user_message:          The user's raw input text.
+        api_key:               Anthropic API key for this tenant.
+        conversation_history:  Prior messages in Anthropic format (optional).
+        user_id:               Tenant user ID for logging (optional).
+
+    Returns:
+        Work Order dict with at minimum: work_id, agent, task_type, goal.
+
     Raises:
-        CLINotFoundError    if the claude CLI is not installed.
-        CLIConnectionError  if the Claude session cannot be established.
-        ValueError          if the agent returns unparseable output.
+        ValueError: if the model returns unparseable output.
+        anthropic.APIError: on API-level failures.
     """
-    result_text: str | None = None
+    client = anthropic.AsyncAnthropic(api_key=api_key)
 
-    async for message in query(
-        prompt=user_message,
-        options=ClaudeAgentOptions(
-            system_prompt=_SYSTEM_PROMPT,
-            allowed_tools=[],   # Classification needs no tools
-            max_turns=3,
-        ),
-    ):
-        if isinstance(message, ResultMessage):
-            result_text = message.result
+    # Classification needs no tools — pure text classification
+    # The master agent does not use the conversation history for routing;
+    # it only looks at the latest user message to classify intent.
+    messages: list[dict] = [{"role": "user", "content": user_message}]
 
-    if not result_text:
+    response = await client.messages.create(
+        model=_MODEL,
+        max_tokens=512,
+        system=_SYSTEM_PROMPT,
+        messages=messages,
+    )
+
+    result_text = ""
+    for block in response.content:
+        if block.type == "text":
+            result_text += block.text
+
+    if not result_text.strip():
         raise ValueError("Master agent returned an empty result.")
 
     work_order = _parse_work_order(result_text)
@@ -125,5 +144,12 @@ async def run(user_message: str) -> dict:
     # Ensure work_id is always present
     if not work_order.get("work_id"):
         work_order["work_id"] = str(uuid.uuid4())
+
+    logger.info(
+        "[master] user_id=%s work_id=%s agent=%s",
+        user_id,
+        work_order.get("work_id"),
+        work_order.get("agent"),
+    )
 
     return work_order

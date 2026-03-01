@@ -7,7 +7,7 @@ Workflow (per /playbooks/customer_support/sop.md):
   1. Fetch all open tickets from "Support – Inbox" Asana project.
   2. Group by section (section = status).
   3. Sort "New" tickets oldest-first; take up to 2.
-  4. For each ticket — via Claude Agent SDK (OAuth):
+  4. For each ticket — via Anthropic Messages API:
        a. Categorize  (Billing | Subscription | Shipping | Quality)
        b. Assign severity  (Low | Medium | High)
        c. Draft a response
@@ -15,19 +15,15 @@ Workflow (per /playbooks/customer_support/sop.md):
   6. Move ticket to "In Progress" section.
   7. Log to ledger/customer_support/responses.jsonl.
 
-Uses Claude Agent SDK for all Claude calls (OAuth, no API key needed).
-Uses tools/asana_client.py for all Asana operations (sync HTTP).
+Uses the Anthropic Python SDK with injected credentials (multi-tenant safe).
+Uses tools/asana_client.py for all Asana operations (async httpx).
 """
 
 import json
-import os
+import logging
 import re
 
-from claude_agent_sdk import (
-    query,
-    ClaudeAgentOptions,
-    ResultMessage,
-)
+import anthropic
 
 from tools.asana_client import (
     get_project_tasks,
@@ -37,6 +33,42 @@ from tools.asana_client import (
     move_task_to_section,
 )
 from tools.logger import append_ledger_record
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Model config
+# ---------------------------------------------------------------------------
+
+_MODEL = "claude-opus-4-6"
+
+# ---------------------------------------------------------------------------
+# Tool definitions for Anthropic tool-use loop
+# ---------------------------------------------------------------------------
+
+_TOOLS: list[dict] = [
+    {
+        "name": "assess_ticket",
+        "description": (
+            "Categorize a support ticket and draft a response. "
+            "Returns category, severity, severity_reason, and draft_response."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "ticket_title": {
+                    "type": "string",
+                    "description": "The title/name of the support ticket.",
+                },
+                "ticket_notes": {
+                    "type": "string",
+                    "description": "The body/notes of the support ticket.",
+                },
+            },
+            "required": ["ticket_title", "ticket_notes"],
+        },
+    }
+]
 
 # ---------------------------------------------------------------------------
 # AI assessment — one Claude call per ticket
@@ -83,37 +115,104 @@ def _parse_json(raw: str) -> dict:
         raise ValueError(f"Cannot parse JSON from: {raw!r}")
 
 
-async def _assess_ticket(name: str, notes: str) -> dict:
-    """Call Claude (via Agent SDK) to categorize + assess one ticket."""
-    result_text: str | None = None
+async def _assess_ticket(name: str, notes: str, client: anthropic.AsyncAnthropic) -> dict:
+    """
+    Call Claude via Anthropic Messages API (tool-use loop) to categorize
+    and draft a response for a single ticket.
+    """
+    messages: list[dict] = [
+        {
+            "role": "user",
+            "content": f"Ticket title: {name}\n\nNotes:\n{notes or '(no notes provided)'}",
+        }
+    ]
 
-    async for msg in query(
-        prompt=f"Ticket title: {name}\n\nNotes:\n{notes or '(no notes provided)'}",
-        options=ClaudeAgentOptions(
-            system_prompt=_ASSESS_SYSTEM_PROMPT,
-            allowed_tools=[],
-            max_turns=3,
-        ),
-    ):
-        if isinstance(msg, ResultMessage):
-            result_text = msg.result
+    # Tool-use loop: send → check tool_use → execute → send tool_result → repeat
+    while True:
+        response = await client.messages.create(
+            model=_MODEL,
+            max_tokens=1024,
+            system=_ASSESS_SYSTEM_PROMPT,
+            messages=messages,
+            tools=_TOOLS,
+        )
 
-    if not result_text:
-        raise ValueError(f"No assessment returned for ticket: {name!r}")
+        # Append assistant turn
+        messages.append({"role": "assistant", "content": response.content})
 
-    return _parse_json(result_text)
+        if response.stop_reason == "end_turn":
+            # Extract text result
+            result_text = ""
+            for block in response.content:
+                if hasattr(block, "text"):
+                    result_text += block.text
+            if not result_text.strip():
+                raise ValueError(f"No assessment returned for ticket: {name!r}")
+            return _parse_json(result_text)
+
+        elif response.stop_reason == "tool_use":
+            # Execute each tool call and collect results
+            tool_results = []
+            for block in response.content:
+                if block.type != "tool_use":
+                    continue
+                tool_input = block.input
+                if block.name == "assess_ticket":
+                    # This is a self-referential tool — the model wants us to
+                    # provide the assessment. We return the raw ticket info back
+                    # so the model can generate the structured response.
+                    tool_result_content = json.dumps({
+                        "ticket_title": tool_input.get("ticket_title", name),
+                        "ticket_notes": tool_input.get("ticket_notes", notes),
+                        "instruction": "Now generate the assessment JSON.",
+                    })
+                else:
+                    tool_result_content = json.dumps({"error": f"Unknown tool: {block.name}"})
+
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": tool_result_content,
+                })
+
+            messages.append({"role": "user", "content": tool_results})
+
+        else:
+            # max_tokens or other stop — collect whatever text we have
+            result_text = ""
+            for block in response.content:
+                if hasattr(block, "text"):
+                    result_text += block.text
+            if result_text.strip():
+                return _parse_json(result_text)
+            raise ValueError(f"Unexpected stop_reason '{response.stop_reason}' for ticket: {name!r}")
 
 
 # ---------------------------------------------------------------------------
 # Public interface
 # ---------------------------------------------------------------------------
 
-async def run(work_order: dict) -> dict:
+async def run(
+    work_order: dict,
+    api_key: str,
+    asana_token: str,
+    asana_support_project_gid: str,
+    user_id: str | None = None,
+) -> dict:
     """
     Execute the CustomerSupportAgent workflow.
-    Returns a sub-agent response dict matching the Work Order response schema.
+
+    Args:
+        work_order:                 Work Order dict from master agent.
+        api_key:                    Anthropic API key for this tenant.
+        asana_token:                Asana Personal Access Token for this tenant.
+        asana_support_project_gid:  GID of the "Support – Inbox" Asana project.
+        user_id:                    Tenant user ID for logging (optional).
+
+    Returns:
+        Sub-agent response dict matching the Work Order response schema.
     """
-    project_gid = os.environ["ASANA_SUPPORT_PROJECT_GID"]
+    client = anthropic.AsyncAnthropic(api_key=api_key)
     actions_taken: list[str] = []
     tickets_processed: list[dict] = []
     needs_human_review = False
@@ -121,10 +220,10 @@ async def run(work_order: dict) -> dict:
     # ------------------------------------------------------------------
     # 1. Fetch tasks & group by section
     # ------------------------------------------------------------------
-    sections = get_sections(project_gid)
+    sections = await get_sections(asana_support_project_gid, asana_token)
     section_map: dict[str, str] = {s["name"]: s["gid"] for s in sections}
 
-    all_tasks = get_project_tasks(project_gid)
+    all_tasks = await get_project_tasks(asana_support_project_gid, asana_token)
     tasks_by_section = group_tasks_by_section(all_tasks)
 
     status_counts: dict[str, int] = {
@@ -166,8 +265,9 @@ async def run(work_order: dict) -> dict:
         task_notes: str = ticket.get("notes", "")
 
         try:
-            assessment = await _assess_ticket(task_name, task_notes)
+            assessment = await _assess_ticket(task_name, task_notes, client)
         except Exception as exc:
+            logger.warning("[customer_support] Assessment failed for '%s': %s", task_name, exc)
             actions_taken.append(f"Assessment failed for '{task_name}': {exc}. Skipping.")
             needs_human_review = True
             continue
@@ -183,11 +283,11 @@ async def run(work_order: dict) -> dict:
             f"{draft}\n\n"
             f"Severity reason: {reason}"
         )
-        add_comment(task_gid, comment)
+        await add_comment(task_gid, comment, asana_token)
 
         # Move to "In Progress"
         if in_progress_gid:
-            move_task_to_section(task_gid, in_progress_gid)
+            await move_task_to_section(task_gid, in_progress_gid, asana_token)
 
         if severity == "High":
             needs_human_review = True
@@ -219,6 +319,7 @@ async def run(work_order: dict) -> dict:
             "agent": "customer_support",
             "task_type": work_order.get("task_type", "process_support_inbox"),
             "work_id": work_order["work_id"],
+            "user_id": user_id,
             "status": "needs_review" if needs_human_review else "success",
             "status_counts": status_counts,
             "tickets_processed": [
